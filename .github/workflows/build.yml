@@ -1,0 +1,124 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create the Android project
+        run: |
+          mkdir -p app/src/main/java/com/example/glass app/src/main/assets
+          cp index.html app/src/main/assets/
+          cat > settings.gradle <<'X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          X
+          cat > app/build.gradle <<'X'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.example.glass'
+            compileSdk 34
+            defaultConfig { applicationId 'com.example.glass'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          X
+          cat > app/src/main/AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries><intent>
+              <action android:name="android.intent.action.MAIN"/>
+              <category android:name="android.intent.category.LAUNCHER"/>
+            </intent></queries>
+            <application android:label="Liquid Glass" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.HOME"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          X
+          cat > app/src/main/java/com/example/glass/MainActivity.java <<'X'
+          package com.example.glass;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.Drawable;
+          import android.os.Bundle;
+          import android.util.Base64;
+          import android.webkit.*;
+          import java.io.ByteArrayOutputStream;
+          import java.util.*;
+          import org.json.*;
+          public class MainActivity extends Activity {
+            WebView w;
+            ValueCallback<android.net.Uri[]> picked;
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              if (req != 1 || picked == null) return;
+              picked.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+              picked = null;
+            }
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.getSettings().setDomStorageEnabled(true);
+              w.addJavascriptInterface(this, "Android");
+              w.setWebChromeClient(new WebChromeClient() {
+                @Override public boolean onShowFileChooser(WebView v, ValueCallback<android.net.Uri[]> cb, FileChooserParams p) {
+                  if (picked != null) picked.onReceiveValue(null);
+                  picked = cb;
+                  try { startActivityForResult(p.createIntent(), 1); }
+                  catch (ActivityNotFoundException e) { picked = null; return false; }
+                  return true;
+                }
+              });
+              w.loadUrl("file:///android_asset/index.html");
+              setContentView(w);
+            }
+            @Override protected void onRestart() { super.onRestart(); w.evaluateJavascript("load()", null); }
+            @Override public void onBackPressed() { w.evaluateJavascript("home()", null); }
+            @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); w.evaluateJavascript("home()", null); }
+            @JavascriptInterface public void say(String t) { runOnUiThread(() -> android.widget.Toast.makeText(this, t, android.widget.Toast.LENGTH_SHORT).show()); }
+            @JavascriptInterface public String list() throws Exception {
+              PackageManager pm = getPackageManager();
+              Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              List<ResolveInfo> apps = pm.queryIntentActivities(i, 0);
+              Collections.sort(apps, new ResolveInfo.DisplayNameComparator(pm));
+              JSONArray out = new JSONArray();
+              for (ResolveInfo r : apps) {
+                Drawable d = r.loadIcon(pm);
+                Bitmap bm = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888);
+                d.setBounds(0, 0, 96, 96);
+                d.draw(new Canvas(bm));
+                ByteArrayOutputStream o = new ByteArrayOutputStream();
+                bm.compress(Bitmap.CompressFormat.PNG, 100, o);
+                out.put(new JSONObject().put("name", r.loadLabel(pm).toString()).put("cat", r.activityInfo.applicationInfo.category)
+                  .put("pkg", r.activityInfo.packageName).put("cls", r.activityInfo.name)
+                  .put("icon", Base64.encodeToString(o.toByteArray(), Base64.NO_WRAP)));
+              }
+              return out.toString();
+            }
+            @JavascriptInterface public void camera() {
+              try { startActivity(new Intent("android.media.action.STILL_IMAGE_CAMERA").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+              catch (ActivityNotFoundException e) { say("No camera app found"); }
+            }
+            @JavascriptInterface public void open(String pkg, String cls) {
+              startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .setClassName(pkg, cls).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            }
+          }
+          X
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: liquid-glass-apk, path: app/build/outputs/apk/debug/app-debug.apk }
